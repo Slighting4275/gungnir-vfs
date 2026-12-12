@@ -1,19 +1,40 @@
 const std = @import("std");
+const Translator = @import("translate_c").Translator;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // @cImport is gone on Zig master: translate the GIO headers in the build graph.
+    // @cImport and b.addTranslateC are gone on Zig master: translate the GIO headers
+    // through the official translate-c package in the build graph.
     // The one-line umbrella header is generated here, not committed as a .h file.
     const header = b.addWriteFiles().add("gungnir_c.h", "#include <gio/gio.h>\n#include <glib-unix.h>\n");
-    const translate = b.addTranslateC(.{
-        .root_source_file = header,
+    const translate_c = b.dependency("translate_c", .{});
+    if (@hasField(std.Io.Terminal, "style")) {
+        patchTranslateCTerminal(b, translate_c.artifact("translate-c"));
+    }
+    const translate: Translator = .init(b, translate_c, .{
+        .c_source_file = header,
         .target = target,
         .optimize = optimize,
     });
-    translate.linkSystemLibrary("gio-2.0", .{}); // include paths + link flags via pkg-config
-    const c_mod = translate.createModule();
+    // Expose gio-2.0's include paths and macros via pkg-config for C translation.
+    const cflags = b.run(&.{ "pkg-config", "--cflags", "gio-2.0" });
+    var it = std.mem.tokenizeAny(u8, cflags, " \t\r\n");
+    while (it.next()) |flag| {
+        if (std.mem.startsWith(u8, flag, "-I")) {
+            const dir = if (flag.len > 2) flag[2..] else it.next() orelse continue;
+            translate.addSystemIncludePath(.{ .cwd_relative = dir });
+        } else if (std.mem.startsWith(u8, flag, "-D")) {
+            const def = if (flag.len > 2) flag[2..] else it.next() orelse continue;
+            if (std.mem.indexOfScalar(u8, def, '=')) |eq| {
+                translate.defineCMacro(def[0..eq], def[eq + 1 ..]);
+            } else {
+                translate.defineCMacro(def, null);
+            }
+        }
+    }
+    const c_mod = translate.mod;
 
     // The shipped library: no test hooks compiled in.
     const mod = moduleOf(b, target, optimize, c_mod, false);
@@ -111,6 +132,50 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit and integration tests");
     test_step.dependOn(&run_unit.step);
     test_step.dependOn(itest);
+}
+
+// The pinned translator and its Aro dependency predate the required terminal style.
+// Build patched copies in the cache until both upstream pins support the new API.
+fn patchTranslateCTerminal(b: *std.Build, exe: *std.Build.Step.Compile) void {
+    const translator = exe.root_module;
+    const aro = translator.import_table.get("aro") orelse @panic("translate-c no longer imports aro");
+    const translator_sources = patchSource(
+        b,
+        translator.root_source_file.?.dirname(),
+        "main.zig",
+        "            .writer = &stderr.interface,",
+        "            .writer = &stderr.interface,\n            .style = .reset,",
+    );
+    const aro_sources = patchSource(
+        b,
+        aro.root_source_file.?.dirname(),
+        "aro/Diagnostics.zig",
+        "            msg.write(.{ .mode = mode, .writer = terminal.writer }, d.details) catch {",
+        "            msg.write(.{ .mode = mode, .writer = terminal.writer, .style = terminal.style }, d.details) catch {",
+    );
+    translator.root_source_file = translator_sources.path(b, "main.zig");
+    aro.root_source_file = aro_sources.path(b, "aro.zig");
+    translator_sources.addStepDependencies(&exe.step);
+    aro_sources.addStepDependencies(&exe.step);
+}
+
+fn patchSource(b: *std.Build, dir: std.Build.LazyPath, file: []const u8, before: []const u8, after: []const u8) std.Build.LazyPath {
+    const patch = b.addSystemCommand(&.{
+        "awk", "-v", b.fmt("before={s}", .{before}), "-v", b.fmt("after={s}", .{after}),
+        \\$0 == before { $0 = after; matches++ }
+        \\{ print }
+        \\END {
+        \\    if (matches == 1) exit 0
+        \\    print FILENAME ": terminal initializer changed; review the Zig compatibility patch" > "/dev/stderr"
+        \\    exit 1
+        \\}
+        ,
+    });
+    patch.addFileArg(dir.path(b, file));
+    const sources = b.addWriteFiles();
+    const patched_dir = sources.addCopyDirectory(dir, "src", .{ .exclude_extensions = &.{std.fs.path.basename(file)} });
+    _ = sources.addCopyFile(patch.captureStdOut(.{}), b.pathJoin(&.{ "src", file }));
+    return patched_dir;
 }
 
 /// The GIO module's root module; `test_hooks` compiles in the integration test's hooks.

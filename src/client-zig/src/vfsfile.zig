@@ -1655,30 +1655,54 @@ fn classFinalize(g_class: c.gpointer, class_data: c.gpointer) callconv(.c) void 
 
 const file_type_info = c.GTypeInfo{
     .class_size = @sizeOf(GungnirFileClass),
+    .base_init = null,
+    .base_finalize = null,
     .class_init = &fileClassInit,
     .class_finalize = &classFinalize,
+    .class_data = null,
     .instance_size = @sizeOf(GungnirFile),
+    .n_preallocs = 0,
+    .instance_init = null,
+    .value_table = null,
 };
 
 const enum_type_info = c.GTypeInfo{
     .class_size = @sizeOf(GungnirEnumClass),
+    .base_init = null,
+    .base_finalize = null,
     .class_init = &enumClassInit,
     .class_finalize = &classFinalize,
+    .class_data = null,
     .instance_size = @sizeOf(GungnirEnum),
+    .n_preallocs = 0,
+    .instance_init = null,
+    .value_table = null,
 };
 
 const monitor_type_info = c.GTypeInfo{
     .class_size = @sizeOf(GungnirMonitorClass),
+    .base_init = null,
+    .base_finalize = null,
     .class_init = &monitorClassInit,
     .class_finalize = &classFinalize,
+    .class_data = null,
     .instance_size = @sizeOf(GungnirMonitor),
+    .n_preallocs = 0,
+    .instance_init = null,
+    .value_table = null,
 };
 
 const stream_type_info = c.GTypeInfo{
     .class_size = @sizeOf(GungnirStreamClass),
+    .base_init = null,
+    .base_finalize = null,
     .class_init = &streamClassInit,
     .class_finalize = &classFinalize,
+    .class_data = null,
     .instance_size = @sizeOf(GungnirStream),
+    .n_preallocs = 0,
+    .instance_init = null,
+    .value_table = null,
 };
 
 const file_iface_info = c.GInterfaceInfo{

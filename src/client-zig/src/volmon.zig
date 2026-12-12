@@ -196,10 +196,15 @@ fn mountInstanceInit(instance: [*c]c.GTypeInstance, g_class: c.gpointer) callcon
 
 const mount_type_info = c.GTypeInfo{
     .class_size = @sizeOf(GungnirMountClass),
+    .base_init = null,
+    .base_finalize = null,
     .class_init = &mountClassInit,
     .class_finalize = null,
+    .class_data = null,
     .instance_size = @sizeOf(GungnirMount),
+    .n_preallocs = 0,
     .instance_init = &mountInstanceInit,
+    .value_table = null,
 };
 
 const mount_iface_info = c.GInterfaceInfo{
@@ -313,10 +318,15 @@ fn volumeInstanceInit(instance: [*c]c.GTypeInstance, g_class: c.gpointer) callco
 
 const volume_type_info = c.GTypeInfo{
     .class_size = @sizeOf(GungnirVolumeClass),
+    .base_init = null,
+    .base_finalize = null,
     .class_init = &volumeClassInit,
     .class_finalize = null,
+    .class_data = null,
     .instance_size = @sizeOf(GungnirVolume),
+    .n_preallocs = 0,
     .instance_init = &volumeInstanceInit,
+    .value_table = null,
 };
 
 const volume_iface_info = c.GInterfaceInfo{
@@ -734,10 +744,15 @@ fn monitorInstanceInit(instance: [*c]c.GTypeInstance, g_class: c.gpointer) callc
 
 const monitor_type_info = c.GTypeInfo{
     .class_size = @sizeOf(GungnirVolumeMonitorClass),
+    .base_init = null,
+    .base_finalize = null,
     .class_init = &monitorClassInit,
     .class_finalize = null,
+    .class_data = null,
     .instance_size = @sizeOf(GungnirVolumeMonitor),
+    .n_preallocs = 0,
     .instance_init = &monitorInstanceInit,
+    .value_table = null,
 };
 
 // ---- Module Registration -----------------------------------------------------

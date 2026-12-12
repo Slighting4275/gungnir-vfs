@@ -5,4 +5,5 @@
 # The local cache dir and install prefix cannot be set from build.zig, hence this wrapper.
 root=$(cd "$(dirname "$0")" && pwd) || exit 1
 cd "$root/src/client-zig" || exit 1
+export ZIG_LOCAL_PKG_DIR="$root/.build/zig-pkg"
 exec zig build --prefix "$root/.build/zig-out" --cache-dir "$root/.build/zig-cache" "$@"

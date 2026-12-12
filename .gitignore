@@ -8,6 +8,7 @@
 /target/
 .zig-cache/
 zig-out/
+zig-pkg/
 /.bug-check/
 *.so
 *.o

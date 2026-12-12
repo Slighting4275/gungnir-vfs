@@ -293,10 +293,15 @@ fn classFinalize(g_class: c.gpointer, class_data: c.gpointer) callconv(.c) void 
 
 const type_info = c.GTypeInfo{
     .class_size = @sizeOf(GungnirFileOpClass),
+    .base_init = null,
+    .base_finalize = null,
     .class_init = &classInit,
     .class_finalize = &classFinalize,
+    .class_data = null,
     .instance_size = @sizeOf(GungnirFileOp),
+    .n_preallocs = 0,
     .instance_init = &instanceInit,
+    .value_table = null,
 };
 
 comptime {

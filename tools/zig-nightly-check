@@ -9,7 +9,7 @@ log_dir="${XDG_CACHE_HOME:-$HOME/.cache}/gungnir"
 mkdir -p "$log_dir"
 log="$log_dir/zig-nightly.log"
 out=$(cd "$root/src/client-zig" &&
-    zig build --prefix "$root/.build/nightly-out" --cache-dir "$root/.build/nightly-cache" 2>&1)
+    ZIG_LOCAL_PKG_DIR="$root/.build/nightly-pkg" zig build --prefix "$root/.build/nightly-out" --cache-dir "$root/.build/nightly-cache" 2>&1)
 st=$?
 ver=$(zig version 2>/dev/null)
 if [ $st -eq 0 ]; then

@@ -136,8 +136,8 @@ rust_static() {
 }
 
 zig_static() {
-    gate "zig fmt" zig fmt --check src/client-zig
-    gate "zig ast-check" sh -c "find src/client-zig -name '*.zig' -not -path '*/.zig-cache/*' -print0 | xargs -0 -n1 zig ast-check"
+    gate "zig fmt" zig fmt --check src/client-zig/build.zig src/client-zig/build.zig.zon src/client-zig/src
+    gate "zig ast-check" sh -c "find src/client-zig -name '*.zig' -not -path '*/.zig-cache/*' -not -path '*/zig-pkg/*' -print0 | xargs -0 -n1 zig ast-check"
 }
 
 release_hooks() { # the shipped daemon never carries the test hooks (milestone 7)
