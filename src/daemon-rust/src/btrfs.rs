@@ -103,11 +103,16 @@ fn live(fd: RawFd) -> bool {
     let mut info = [0u64; INFO_WORDS];
     // SAFETY: a buffer of exactly the size the request encodes.
     let r = unsafe { libc::ioctl(fd, BTRFS_IOC_GET_SUBVOL_INFO as _, info.as_mut_ptr()) };
-    r == 0 && live_info(&info)
+    live_info(r, &info)
 }
 
-fn live_info(info: &[u64; INFO_WORDS]) -> bool {
-    info[INFO_FLAGS_WORD] & ROOT_SUBVOL_RDONLY == 0
+fn live_info(result: i32, info: &[u64; INFO_WORDS]) -> bool {
+    // Some kernels return 1 after a successful root backref lookup. Others
+    // return 1 without copying the result. Require a populated tree ID so a
+    // zero-filled buffer can never cause a snapshot to be treated as live.
+    matches!(result, 0 | 1)
+        && info[0] != 0
+        && info[INFO_FLAGS_WORD] & ROOT_SUBVOL_RDONLY == 0
         && info[INFO_PARENT_UUID_WORD] == 0
         && info[INFO_PARENT_UUID_WORD + 1] == 0
 }
@@ -334,6 +339,23 @@ mod tests {
             unsafe { libc::ioctl(f.as_raw_fd(), SUBVOL_SETFLAGS as _, &raw const flags) },
             0
         );
+    }
+
+    #[test]
+    fn a_positive_lookup_needs_filled_subvolume_info() {
+        let mut info = [0; INFO_WORDS];
+        assert!(!live_info(1, &info));
+        assert!(!live_info(0, &info));
+        info[0] = 256;
+        assert!(live_info(0, &info));
+        assert!(live_info(1, &info));
+        assert!(!live_info(-1, &info));
+        assert!(!live_info(2, &info));
+        info[INFO_FLAGS_WORD] = ROOT_SUBVOL_RDONLY;
+        assert!(!live_info(1, &info));
+        info[INFO_FLAGS_WORD] = 0;
+        info[INFO_PARENT_UUID_WORD + 1] = 1;
+        assert!(!live_info(1, &info));
     }
 
     /// Any depth, through plain directories and through other subvolumes.

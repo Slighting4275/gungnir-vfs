@@ -4,6 +4,8 @@
 
 Gungnir is a high-performance replacement for GVfs, the GNOME virtual filesystem layer. It is designed as a non-blocking I/O pipeline. The design goal is that no filesystem call or UI application thread blocks or hangs on a broken mount, stalled network share, or metadata lock; that goal is not yet met in every case (G-N, BC-PR-F005 are open).
 
+[Mount health and SSHFS recovery](WIKI.md) · [Changelog](CHANGELOG.md)
+
 ---
 
 ## Architecture & Milestones
@@ -40,7 +42,7 @@ Gungnir's 12-milestone architecture aims at stall-free virtual filesystem operat
 
 - **Zero-Copy IPC & Futex Signaling**: Client and daemon communicate through sealed `memfd` shared memory rings. Process-shared futexes (`FUTEX_WAIT` / `FUTEX_WAKE`) eliminate CPU spin and latency. D-Bus is completely excluded from the data plane.
 - **Persistent Inode-Resilient Metadata**: Stored in SQLite in WAL mode. Rows are uniquely keyed by filesystem UUID, subvolume ID, inode number, and generation number. Metadata follows renames and moves within one filesystem; a move to another filesystem loses it. It survives inode recycling via birth-time (`btime`) checks.
-- **Fail-Fast Mount Health Protection**: A dedicated sacrificial thread monitor probes network (NFS, SMB/CIFS, 9P, Ceph) and FUSE mounts. Mounts exceeding deadlines or exhibiting kernel stalls are marked suspect; subsequent requests are rejected immediately with `SuspectMount` before any syscall touches them.
+- **Mount health.** The daemon probes network and FUSE mounts in the background. When a probe reports a hung or disconnected mount, guarded metadata requests fail quickly with `SuspectMount`. The SSHFS service handles reconnection.
 - **High-Performance Async File Operations**: Direct `io_uring` queues execute file copies, moves, and deletions with zero main-thread overhead. Transparently uses Btrfs/XFS reflink (`FICLONE`), sparse extent skipping (`SEEK_DATA` / `SEEK_HOLE`), and atomic temporary file swapping.
 - **Strict Host Security**: Build and test outputs are confined to `.build/` to honor hardened `noexec` `/tmp` environments. Zero personal data or host credentials in code or commits.
 
@@ -59,7 +61,7 @@ Supported configurations (D-025):
 
 Build requirements:
 
-- Zig master (nightly)
+- Zig master (nightly). Check `src/client-zig/build.zig.zon` for the minimum version. The first build needs access to the pinned `translate-c` dependency unless it is already cached.
 - Rust stable (edition 2024)
 - GLib/GIO development packages and `pkg-config`
 
