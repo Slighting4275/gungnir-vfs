@@ -67,6 +67,30 @@ download_zig_file() {
     mv -f -- "$dest.part" "$dest"
 }
 
+# Some runners cannot negotiate Git with Codeberg. Seed Zig's global
+# download cache with the corresponding source archives. Zig still checks
+# each package against the hash in its parent manifest before building.
+cache_zig_package() {
+    local repo=$1 manifest=$2 rev hash
+    rev=$(sed -n "s|^ *\.url = \"git+https://codeberg.org/ziglang/$repo#\([a-f0-9]*\)\",.*|\1|p" "$manifest")
+    hash=$(sed -n 's/^ *\.hash = "\([^"]*\)",.*/\1/p' "$manifest")
+    if [[ ! $rev =~ ^[a-f0-9]{40}$ || ! $hash =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]+$ ]]; then
+        echo "Missing or ambiguous Zig dependency pin for $repo" >&2
+        return 1
+    fi
+    archive="$ZIG_GLOBAL_CACHE_DIR/p/$hash.tar.gz"
+    download_zig_file "https://codeberg.org/ziglang/$repo/archive/$rev.tar.gz" "$archive" 120
+}
+
+cache_zig_packages() {
+    local archive
+    export ZIG_GLOBAL_CACHE_DIR=${ZIG_GLOBAL_CACHE_DIR:-"$root/.build/zig-global-cache"}
+    mkdir -p "$ZIG_GLOBAL_CACHE_DIR/p"
+    cache_zig_package translate-c src/client-zig/build.zig.zon
+    tar -xOf "$archive" translate-c/build.zig.zon >.build/zig-dl/translate-c.zon
+    cache_zig_package arocc .build/zig-dl/translate-c.zon
+}
+
 # Zig master from ziglang.org, accepted only if minisign verifies the tarball against
 # Zig's pinned public key (ZIG_PUBKEY), the signed trusted comment names exactly that file, the sha256 matches
 # index.json, and it is not older than build.zig.zon's minimum_zig_version (Zig itself
@@ -137,6 +161,7 @@ zig)
     # An OR-list would disable errexit throughout install_zig.
     set -e
     install_zig
+    cache_zig_packages
     rustc --version && pkg-config --modversion gio-2.0
     ;;
 tester) tester ;;
