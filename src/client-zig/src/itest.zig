@@ -1494,10 +1494,12 @@ fn checkUiThread(ctx: *Ctx) ?[*:0]const u8 {
         p.* = tmpPath(ctx.tmp_dir, n.ptr);
         if (!createFile(p.*)) return "could not create a test file";
     }
-    defer for (paths) |p| {
-        removeFile(p);
-        c.g_free(p);
-    };
+    defer {
+        for (paths) |p| {
+            removeFile(p);
+            c.g_free(p);
+        }
+    }
     const file = c.g_file_new_for_path(paths[0]);
     defer c.g_object_unref(file);
     var err: [*c]c.GError = null;

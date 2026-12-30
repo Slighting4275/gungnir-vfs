@@ -67,28 +67,33 @@ download_zig_file() {
     mv -f -- "$dest.part" "$dest"
 }
 
-# Some runners cannot negotiate Git with Codeberg. Seed Zig's global
-# download cache with the corresponding source archives. Zig still checks
-# each package against the hash in its parent manifest before building.
+# Some runners cannot negotiate Git with Codeberg. Check the package
+# hash before reading its manifest or making it available to the build.
 cache_zig_package() {
-    local repo=$1 manifest=$2 rev hash
+    local repo=$1 manifest=$2 rev hash archive actual
     rev=$(sed -n "s|^ *\.url = \"git+https://codeberg.org/ziglang/$repo#\([a-f0-9]*\)\",.*|\1|p" "$manifest")
     hash=$(sed -n 's/^ *\.hash = "\([^"]*\)",.*/\1/p' "$manifest")
     if [[ ! $rev =~ ^[a-f0-9]{40}$ || ! $hash =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]+$ ]]; then
         echo "Missing or ambiguous Zig dependency pin for $repo" >&2
         return 1
     fi
-    archive="$ZIG_GLOBAL_CACHE_DIR/p/$hash.tar.gz"
-    download_zig_file "https://codeberg.org/ziglang/$repo/archive/$rev.tar.gz" "$archive" 120
+    archive="$root/.build/zig-dl/$repo.tar.gz"
+    download_zig_file "https://codeberg.org/ziglang/$repo/archive/$rev.tar.gz" "$archive" 120 || return 1
+    actual=$("$root/.build/zig-dl/zig/zig" fetch "$archive") || return 1
+    if [ "$actual" != "$hash" ]; then
+        echo "Zig package hash mismatch for $repo" >&2
+        return 1
+    fi
+    local dir="$root/.build/ci-packages/$hash"
+    mkdir -p "$dir" || return 1
+    tar -xzf "$archive" -C "$dir" --strip-components=1 --no-same-owner || return 1
+    printf '%s\n' "$dir/build.zig.zon"
 }
 
 cache_zig_packages() {
-    local archive
-    export ZIG_GLOBAL_CACHE_DIR=${ZIG_GLOBAL_CACHE_DIR:-"$root/.build/zig-global-cache"}
-    mkdir -p "$ZIG_GLOBAL_CACHE_DIR/p"
-    cache_zig_package translate-c src/client-zig/build.zig.zon
-    tar -xOf "$archive" translate-c/build.zig.zon >.build/zig-dl/translate-c.zon
-    cache_zig_package arocc .build/zig-dl/translate-c.zon
+    local manifest
+    manifest=$(cache_zig_package translate-c src/client-zig/build.zig.zon)
+    cache_zig_package arocc "$manifest" >/dev/null
 }
 
 # Zig master from ziglang.org, accepted only if minisign verifies the tarball against
