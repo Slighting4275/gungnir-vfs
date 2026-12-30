@@ -60,15 +60,18 @@ fn benign(e: &io::Error) -> bool {
 }
 
 /// Whether `path` is on btrfs.
-#[must_use]
-pub fn is_btrfs(path: &Path) -> bool {
-    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
+///
+/// # Errors
+/// Returns a path conversion or filesystem lookup error.
+pub fn is_btrfs(path: &Path) -> io::Result<bool> {
+    let c = CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: an all-zero statfs is valid, and the kernel only writes to it.
     let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: a valid path and out pointer.
-    unsafe { libc::statfs(c.as_ptr(), &raw mut fs) == 0 && fs.f_type == BTRFS_SUPER_MAGIC }
+    if unsafe { libc::statfs(c.as_ptr(), &raw mut fs) } != 0 {
+        return Err(last_err());
+    }
+    Ok(fs.f_type == BTRFS_SUPER_MAGIC)
 }
 
 /// Open subvolume `rel` below `root`, following no link. `None`: it is not one, after all.
@@ -97,39 +100,43 @@ fn open_rel(root: RawFd, rel: &Path) -> io::Result<Option<OwnedFd>> {
 
 /// Whether a subvolume is one the user works in: not read-only, which `g_file_trash`
 /// cannot use and no empty could finish, and not a snapshot, whose trash is a backup's
-/// copy of the real one, not a thing to list again or to delete. An unknown answer counts
-/// as no: leaving a trash out is safe, deleting a backup is not.
-fn live(fd: RawFd) -> bool {
+/// copy of the real one. Keep unknown cases distinct so scans can report gaps.
+fn live(fd: RawFd) -> io::Result<bool> {
     let mut info = [0u64; INFO_WORDS];
     // SAFETY: a buffer of exactly the size the request encodes.
     let r = unsafe { libc::ioctl(fd, BTRFS_IOC_GET_SUBVOL_INFO as _, info.as_mut_ptr()) };
     live_info(r, &info)
 }
 
-fn live_info(result: i32, info: &[u64; INFO_WORDS]) -> bool {
+fn live_info(result: i32, info: &[u64; INFO_WORDS]) -> io::Result<bool> {
+    if result < 0 {
+        return Err(last_err());
+    }
     // Some kernels return 1 after a successful root backref lookup. Others
     // return 1 without copying the result. Require a populated tree ID so a
     // zero-filled buffer can never cause a snapshot to be treated as live.
-    matches!(result, 0 | 1)
-        && info[0] != 0
-        && info[INFO_FLAGS_WORD] & ROOT_SUBVOL_RDONLY == 0
+    if !matches!(result, 0 | 1) || info[0] == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing Btrfs subvolume information",
+        ));
+    }
+    Ok(info[INFO_FLAGS_WORD] & ROOT_SUBVOL_RDONLY == 0
         && info[INFO_PARENT_UUID_WORD] == 0
-        && info[INFO_PARENT_UUID_WORD + 1] == 0
+        && info[INFO_PARENT_UUID_WORD + 1] == 0)
 }
 
-/// Whether `path` is in a snapshot: a subvolume with a parent, or a read-only one. On btrfs
-/// an answer that cannot be had counts as yes: its root can be unreadable while the trash
-/// below it is not, and hiding a trash is safe where deleting a backup is not.
-#[must_use]
-pub fn is_snapshot(path: &Path) -> bool {
-    if !is_btrfs(path) {
-        return false;
+/// Whether the volume is a snapshot or read-only.
+///
+/// # Errors
+/// If classification fails the caller must omit this volume and report a partial scan.
+pub fn is_snapshot(path: &Path) -> io::Result<bool> {
+    if !is_btrfs(path)? {
+        return Ok(false);
     }
     let flags = libc::O_RDONLY | libc::O_DIRECTORY;
-    let Ok(fd) = open_at(libc::AT_FDCWD, path.as_os_str().as_bytes(), flags) else {
-        return true;
-    };
-    !live(fd.as_raw_fd())
+    let fd = open_at(libc::AT_FDCWD, path.as_os_str().as_bytes(), flags)?;
+    live(fd.as_raw_fd()).map(|writable| !writable)
 }
 
 /// The path of child `tree` of the subvolume at `fd`, relative to it.
@@ -207,6 +214,15 @@ fn children(fd: RawFd, room: usize) -> (Vec<(u64, u64)>, bool) {
 /// filesystem that is not btrfs has none.
 #[must_use]
 pub fn subvolumes(root: &Path, max: usize, skip: &dyn Fn(&Path) -> bool) -> (Vec<PathBuf>, bool) {
+    scan_subvolumes(root, max, skip, live)
+}
+
+fn scan_subvolumes(
+    root: &Path,
+    max: usize,
+    skip: &dyn Fn(&Path) -> bool,
+    classify: impl Fn(RawFd) -> io::Result<bool>,
+) -> (Vec<PathBuf>, bool) {
     let t0 = Instant::now();
     let flags = libc::O_RDONLY | libc::O_DIRECTORY;
     let top = match open_at(libc::AT_FDCWD, root.as_os_str().as_bytes(), flags) {
@@ -216,8 +232,10 @@ pub fn subvolumes(root: &Path, max: usize, skip: &dyn Fn(&Path) -> bool) -> (Vec
     // SAFETY: an all-zero statfs is valid, and the kernel only writes to it.
     let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: a live descriptor and a valid out pointer.
-    if unsafe { libc::fstatfs(top.as_raw_fd(), &raw mut fs) } != 0 || fs.f_type != BTRFS_SUPER_MAGIC
-    {
+    if unsafe { libc::fstatfs(top.as_raw_fd(), &raw mut fs) } != 0 {
+        return (Vec::new(), false);
+    }
+    if fs.f_type != BTRFS_SUPER_MAGIC {
         return (Vec::new(), true);
     }
     let (mut out, mut complete) = (Vec::new(), true);
@@ -244,8 +262,10 @@ pub fn subvolumes(root: &Path, max: usize, skip: &dyn Fn(&Path) -> bool) -> (Vec
                     continue;
                 }
             }
-            if live(held.as_raw_fd()) {
-                out.push(path);
+            match classify(held.as_raw_fd()) {
+                Ok(true) => out.push(path),
+                Ok(false) => {}
+                Err(_) => complete = false,
             }
             held.as_raw_fd()
         };
@@ -344,18 +364,18 @@ mod tests {
     #[test]
     fn a_positive_lookup_needs_filled_subvolume_info() {
         let mut info = [0; INFO_WORDS];
-        assert!(!live_info(1, &info));
-        assert!(!live_info(0, &info));
+        assert!(live_info(1, &info).is_err());
+        assert!(live_info(0, &info).is_err());
         info[0] = 256;
-        assert!(live_info(0, &info));
-        assert!(live_info(1, &info));
-        assert!(!live_info(-1, &info));
-        assert!(!live_info(2, &info));
+        assert!(live_info(0, &info).unwrap());
+        assert!(live_info(1, &info).unwrap());
+        assert!(live_info(-1, &info).is_err());
+        assert!(live_info(2, &info).is_err());
         info[INFO_FLAGS_WORD] = ROOT_SUBVOL_RDONLY;
-        assert!(!live_info(1, &info));
+        assert!(!live_info(1, &info).unwrap());
         info[INFO_FLAGS_WORD] = 0;
         info[INFO_PARENT_UUID_WORD + 1] = 1;
-        assert!(!live_info(1, &info));
+        assert!(!live_info(1, &info).unwrap());
     }
 
     /// Any depth, through plain directories and through other subvolumes.
@@ -411,15 +431,18 @@ mod tests {
             );
             return;
         }
-        assert!(is_snapshot(&root.join("snap")));
-        assert!(!is_snapshot(&a));
-        assert!(!is_snapshot(Path::new("/proc")), "not btrfs: no such thing");
-        // Cannot be asked: counts as one.
+        assert!(is_snapshot(&root.join("snap")).unwrap());
+        assert!(!is_snapshot(&a).unwrap());
+        assert!(
+            !is_snapshot(Path::new("/proc")).unwrap(),
+            "not btrfs: no such thing"
+        );
+        // An inaccessible root is distinct from a known snapshot.
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&a, fs::Permissions::from_mode(0o311)).unwrap();
         // SAFETY: plain getter.
         let unreadable = unsafe { libc::geteuid() } != 0;
-        assert_eq!(is_snapshot(&a), unreadable);
+        assert_eq!(is_snapshot(&a).is_err(), unreadable);
         fs::set_permissions(&a, fs::Permissions::from_mode(0o755)).unwrap();
         let (got, _) = subvolumes(&root, SUBVOLS_MAX, &|_| false);
         assert_eq!(got, vec![a.clone()]);
@@ -466,6 +489,13 @@ mod tests {
         create_subvolume(&a).unwrap();
         let (got, complete) = subvolumes(&root, SUBVOLS_MAX, &|p| p == a);
         assert!(got.is_empty() && !complete);
+        let (unknown, whole) = scan_subvolumes(&root, SUBVOLS_MAX, &|_| false, |_| {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        });
+        assert!(
+            unknown.is_empty() && !whole,
+            "unknown subvolume reported complete"
+        );
         let _ = fs::remove_dir_all(&a);
         let _ = fs::remove_dir_all(&root);
     }

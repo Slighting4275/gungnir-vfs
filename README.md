@@ -42,7 +42,7 @@ Gungnir's 12-milestone architecture aims at stall-free virtual filesystem operat
 
 - **Zero-Copy IPC & Futex Signaling**: Client and daemon communicate through sealed `memfd` shared memory rings. Process-shared futexes (`FUTEX_WAIT` / `FUTEX_WAKE`) eliminate CPU spin and latency. D-Bus is completely excluded from the data plane.
 - **Persistent Inode-Resilient Metadata**: Stored in SQLite in WAL mode. Rows are uniquely keyed by filesystem UUID, subvolume ID, inode number, and generation number. Metadata follows renames and moves within one filesystem; a move to another filesystem loses it. It survives inode recycling via birth-time (`btime`) checks.
-- **Mount health.** The daemon probes network and FUSE mounts in the background. When a probe reports a hung or disconnected mount, guarded metadata requests fail quickly with `SuspectMount`. The SSHFS service handles reconnection.
+- **Mount health.** The daemon probes network and FUSE mounts in the background. When a probe reports a hung or disconnected mount, guarded metadata requests fail quickly with `SuspectMount`. A response before the probe deadline clears the suspect state. The SSHFS service handles reconnection.
 - **High-Performance Async File Operations**: Direct `io_uring` queues execute file copies, moves, and deletions with zero main-thread overhead. Transparently uses Btrfs/XFS reflink (`FICLONE`), sparse extent skipping (`SEEK_DATA` / `SEEK_HOLE`), and atomic temporary file swapping.
 - **Strict Host Security**: Build and test outputs are confined to `.build/` to honor hardened `noexec` `/tmp` environments. Zero personal data or host credentials in code or commits.
 

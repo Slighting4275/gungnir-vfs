@@ -9,7 +9,7 @@ Autonomous agents must strictly adhere to this two-language architecture:
 - **Language / Toolchain:** **Zig master (nightly)**, auto-updated every night. Target output is `libgiogungnir.so`.
   - Run `zig version` before writing any Zig code, and code against that installed std, not against memory of older Zig releases (0.15 and earlier APIs are frequently wrong here).
   - Whether this morning's nightly still builds the module: `~/.cache/gungnir/zig-nightly.log` (written at 06:00 by the user timer `gungnir-zig-nightly`, `tools/zig-nightly-check`); read it first when a Zig build fails before you changed anything.
-  - If a nightly update breaks the build, read the installed std source to fix it: `zig env` prints `.std_dir` (e.g. `grep -rn 'pub fn addTranslateC' "$(zig env | sed -n 's/.*\.std_dir = "\(.*\)",/\1/p')"`). Never guess API names.
+  - If a nightly update breaks the build, read the installed std source to fix it: `zig env` prints `.std_dir`. Never guess API names.
   - `build.zig.zon` `minimum_zig_version` records the OLDEST nightly the project is verified on: the ziglang.org master that CI downloads (it can lag the newest nightly by weeks). Zig does not enforce the field, so CI compares `zig version` against it. Raise it only when the code starts to need a newer std API, never just because a newer nightly also works.
 - **Required Module Entry Points:**
   Must export standard GIO extension module symbols:
@@ -28,7 +28,7 @@ Autonomous agents must strictly adhere to this two-language architecture:
   - `get_supported_uri_schemes` returns GungnirVfs's own static, NULL-terminated class list (`{ "file", "trash", "recent", NULL }`; only schemes that work). Never return `g_vfs_get_supported_uri_schemes(g_vfs_get_local())`: GVfs caches the element pointers, which point into the local VFS's private scheme table (freed by `g_vfs_unregister_uri_scheme`: use-after-free), and the base class would list `resource` twice.
 - **C Linkage & VTable Definitions:**
   - Link `libc` and `libgio-2.0` (mandatory; host GTK processes already link glibc).
-  - Consume GLib/GIO headers exclusively through the build graph: `b.addTranslateC` on a header generated in `build.zig` (`#include <gio/gio.h>`), imported as module `c` (`const c = @import("c");`). `@cImport` no longer exists on Zig master.
+  - Consume GLib/GIO headers exclusively through the build graph: the pinned `translate_c.Translator` dependency on a header generated in `build.zig` (`#include <gio/gio.h>`), imported as module `c` (`const c = @import("c");`). `@cImport` no longer exists on Zig master.
   - Variadic C macros (e.g. `g_critical`, `g_warning`) cannot be translated; call the underlying function (`c.g_log`) directly.
   - Implement GObject virtual tables (`GVfsClass`, `GFileIface`) as Zig `extern struct` types containing typed function pointers matching C ABI prototypes. Untyped `*anyopaque` or `void*` casts for vtables are forbidden. Class structs embed the translated parent class (`extern struct { parent_class: c.GVfsClass }`) and `class_init` assigns typed `callconv(.c)` functions to its slots; the only pointer casts allowed are GObject's own: `class_init`'s `gpointer` class argument to the class struct, and instance upcasts such as `*GIOModule` to `*GTypeModule`.
 - **Panic Prevention & C-ABI Safety:**
@@ -69,7 +69,7 @@ Autonomous agents must strictly adhere to this two-language architecture:
 - BANNED: D-Bus as a bulk data transfer plane. D-Bus is permitted only for initial activation.
 - BANNED: `tokio-uring`.
 - BANNED: `DefaultHasher` / SipHash for any persisted identifier.
-- BANNED: `@cImport` (removed on Zig master; use `b.addTranslateC`).
+- BANNED: `@cImport` (removed on Zig master; use the pinned `translate_c` package in the build graph).
 
 ## 3. HOST ENVIRONMENT CONSTRAINTS (Arch Linux host)
 - Hardened mount rule: `/tmp` is mounted `noexec`. Never build, link, or execute binaries from `/tmp`.

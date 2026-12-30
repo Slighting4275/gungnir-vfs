@@ -8,12 +8,12 @@ If a metadata request returns `SuspectMount`, check the mount before retrying. A
 
 | State | What happened | Effect on guarded metadata requests |
 | --- | --- | --- |
-| Healthy | The probe answered promptly. | Proceed. |
+| Healthy | The mount is new and awaiting its first probe, or the last probe answered promptly. | Proceed. |
 | Slow | The probe answered late but within its deadline. | Proceed. |
 | Hung | The probe missed its deadline or timed out. | Fail fast with `SuspectMount`. |
 | Gone | The probe reported a lost connection or another dead-mount error. | Fail fast with `SuspectMount`. |
 
-A successful probe clears the suspect state. A probe that is still blocked keeps its thread until the kernel returns. The monitor avoids starting a second probe for the same mount. Direct filesystem calls by other applications can still block.
+Only a reply before the deadline clears the suspect state. A late reply leaves the mount marked Hung until a later probe succeeds in time. A probe that is still blocked keeps its thread until the kernel returns. The monitor avoids starting a second probe for the same mount. Direct filesystem calls by other applications can still block.
 
 ## Recover an SSHFS mount
 

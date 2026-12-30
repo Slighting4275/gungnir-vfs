@@ -404,7 +404,7 @@ impl Svc {
             host_subvols: self.host_subvols,
             blocked: &|p| self.blocked(p),
             fuse_gone: &|p| self.ops.gone(p.as_os_str().as_bytes()),
-            is_snapshot: &|p| btrfs::is_snapshot(p),
+            is_snapshot: &btrfs::is_snapshot,
             subvolumes: &|roots| self.subvolumes(roots, fresh),
         });
         found.complete &= readable;

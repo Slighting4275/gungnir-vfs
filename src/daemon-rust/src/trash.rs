@@ -646,7 +646,7 @@ pub fn subvolume_tops(root: &Path, skip: &dyn Fn(&Path) -> bool) -> Vec<PathBuf>
         .filter(|p| {
             !skip(p)
                 && fs::symlink_metadata(p).is_ok_and(|m| m.dev() != dev)
-                && !crate::btrfs::is_btrfs(p)
+                && matches!(crate::btrfs::is_btrfs(p), Ok(false))
         })
         .collect()
 }
@@ -1326,7 +1326,7 @@ pub struct Volumes<'a> {
     pub blocked: &'a dyn Fn(&Path) -> bool,
     pub fuse_gone: &'a dyn Fn(&Path) -> bool,
     /// Whether a btrfs mount is a snapshot (asked only of mounts not `blocked`).
-    pub is_snapshot: &'a dyn Fn(&Path) -> bool,
+    pub is_snapshot: &'a dyn Fn(&Path) -> io::Result<bool>,
     /// The subvolumes below these roots, and whether that is all of them.
     pub subvolumes: &'a dyn Fn(Vec<PathBuf>) -> (Vec<PathBuf>, bool),
 }
@@ -1378,8 +1378,18 @@ pub fn discover(v: &Volumes<'_>) -> Dirs {
     .flatten()
     .filter_map(|p| mount_of(&tops, p).cloned())
     .collect();
+    let mut classified = true;
     tops.retain(|t| {
-        !roots.contains(t) || blocked(t) || lived_on.contains(t) || !(v.is_snapshot)(t)
+        if !roots.contains(t) || blocked(t) || lived_on.contains(t) {
+            return true;
+        }
+        match (v.is_snapshot)(t) {
+            Ok(snapshot) => !snapshot,
+            Err(_) => {
+                classified = false;
+                false
+            }
+        }
     });
     roots.retain(|t| tops.contains(t));
     // A subvolume needs no mount of its own, and g_file_trash treats it as a volume.
@@ -1417,7 +1427,7 @@ pub fn discover(v: &Volumes<'_>) -> Dirs {
     Dirs {
         dirs,
         skipped,
-        complete,
+        complete: complete && classified,
     }
 }
 
@@ -2298,6 +2308,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unknown_volume_is_excluded_and_reported() {
+        let t = T::new("unknown-volume");
+        let top = t.0.join("volume");
+        fs::create_dir_all(top.join(format!(".Trash-{}/files", me()))).unwrap();
+        let found = discover(&Volumes {
+            table: &table(""),
+            home: None,
+            home_root: None,
+            uid: me(),
+            extra_tops: &[top],
+            host_subvols: false,
+            blocked: &|_| false,
+            fuse_gone: &|_| false,
+            is_snapshot: &|_| Err(io::Error::from_raw_os_error(libc::EIO)),
+            subvolumes: &|roots| {
+                assert!(roots.is_empty());
+                (Vec::new(), true)
+            },
+        });
+        assert!(found.dirs.is_empty());
+        assert!(!found.complete);
+    }
+
     /// Discovery from a table alone: a hung volume is named and never opened, a FUSE
     /// mount whose server is gone is left out without making the listing partial, and the
     /// subvolume search's verdict is the listing's.
@@ -2329,7 +2363,7 @@ mod tests {
             host_subvols: false,
             blocked: &|p| p.starts_with(&hung),
             fuse_gone: &|p| p.starts_with(&dead),
-            is_snapshot: &|_| false,
+            is_snapshot: &|_| Ok(false),
             subvolumes: &|_| (Vec::new(), false),
         });
         let tops: Vec<&Path> = found.dirs.iter().map(|d| d.top.as_path()).collect();

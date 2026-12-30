@@ -40,6 +40,7 @@
 //! (a class reference that is never dropped), so a finishing op thread can never run
 //! code from an unloaded library.
 const std = @import("std");
+const gtype = @import("gtype.zig");
 const c = @import("c");
 const ipc = @import("ipc.zig");
 const rpc = @import("rpc.zig");
@@ -291,18 +292,13 @@ fn classFinalize(g_class: c.gpointer, class_data: c.gpointer) callconv(.c) void 
     _ = class_data;
 }
 
-const type_info = c.GTypeInfo{
-    .class_size = @sizeOf(GungnirFileOpClass),
-    .base_init = null,
-    .base_finalize = null,
-    .class_init = &classInit,
-    .class_finalize = &classFinalize,
-    .class_data = null,
-    .instance_size = @sizeOf(GungnirFileOp),
-    .n_preallocs = 0,
-    .instance_init = &instanceInit,
-    .value_table = null,
-};
+const type_info = gtype.typeInfo(
+    GungnirFileOpClass,
+    GungnirFileOp,
+    &classInit,
+    &classFinalize,
+    &instanceInit,
+);
 
 comptime {
     std.debug.assert(@sizeOf(GungnirFileOpClass) <= std.math.maxInt(u16));

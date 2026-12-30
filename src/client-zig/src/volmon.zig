@@ -16,6 +16,7 @@
 //! the difference; unchanged mounts keep their objects. While the watch runs, only it
 //! refreshes the cached list, so a getter racing a change can never swallow its signal.
 const std = @import("std");
+const gtype = @import("gtype.zig");
 const c = @import("c");
 const mountfilter = @import("mountfilter.zig");
 const health = @import("health.zig");
@@ -194,18 +195,13 @@ fn mountInstanceInit(instance: [*c]c.GTypeInstance, g_class: c.gpointer) callcon
     self.volume = null;
 }
 
-const mount_type_info = c.GTypeInfo{
-    .class_size = @sizeOf(GungnirMountClass),
-    .base_init = null,
-    .base_finalize = null,
-    .class_init = &mountClassInit,
-    .class_finalize = null,
-    .class_data = null,
-    .instance_size = @sizeOf(GungnirMount),
-    .n_preallocs = 0,
-    .instance_init = &mountInstanceInit,
-    .value_table = null,
-};
+const mount_type_info = gtype.typeInfo(
+    GungnirMountClass,
+    GungnirMount,
+    &mountClassInit,
+    null,
+    &mountInstanceInit,
+);
 
 const mount_iface_info = c.GInterfaceInfo{
     .interface_init = &mountInterfaceInit,
@@ -316,18 +312,13 @@ fn volumeInstanceInit(instance: [*c]c.GTypeInstance, g_class: c.gpointer) callco
     c.g_weak_ref_init(&self.mount, null);
 }
 
-const volume_type_info = c.GTypeInfo{
-    .class_size = @sizeOf(GungnirVolumeClass),
-    .base_init = null,
-    .base_finalize = null,
-    .class_init = &volumeClassInit,
-    .class_finalize = null,
-    .class_data = null,
-    .instance_size = @sizeOf(GungnirVolume),
-    .n_preallocs = 0,
-    .instance_init = &volumeInstanceInit,
-    .value_table = null,
-};
+const volume_type_info = gtype.typeInfo(
+    GungnirVolumeClass,
+    GungnirVolume,
+    &volumeClassInit,
+    null,
+    &volumeInstanceInit,
+);
 
 const volume_iface_info = c.GInterfaceInfo{
     .interface_init = &volumeInterfaceInit,
@@ -742,18 +733,13 @@ fn monitorInstanceInit(instance: [*c]c.GTypeInstance, g_class: c.gpointer) callc
     startWatch(self);
 }
 
-const monitor_type_info = c.GTypeInfo{
-    .class_size = @sizeOf(GungnirVolumeMonitorClass),
-    .base_init = null,
-    .base_finalize = null,
-    .class_init = &monitorClassInit,
-    .class_finalize = null,
-    .class_data = null,
-    .instance_size = @sizeOf(GungnirVolumeMonitor),
-    .n_preallocs = 0,
-    .instance_init = &monitorInstanceInit,
-    .value_table = null,
-};
+const monitor_type_info = gtype.typeInfo(
+    GungnirVolumeMonitorClass,
+    GungnirVolumeMonitor,
+    &monitorClassInit,
+    null,
+    &monitorInstanceInit,
+);
 
 // ---- Module Registration -----------------------------------------------------
 
