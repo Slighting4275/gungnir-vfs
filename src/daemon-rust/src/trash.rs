@@ -1379,17 +1379,18 @@ pub fn discover(v: &Volumes<'_>) -> Dirs {
     .filter_map(|p| mount_of(&tops, p).cloned())
     .collect();
     let mut classified = true;
+    let mut excluded = Vec::new();
     tops.retain(|t| {
         if !roots.contains(t) || blocked(t) || lived_on.contains(t) {
             return true;
         }
         match (v.is_snapshot)(t) {
-            Ok(snapshot) => !snapshot,
-            Err(_) => {
-                classified = false;
-                false
-            }
+            Ok(false) => return true,
+            Ok(true) => {}
+            Err(_) => classified = false,
         }
+        excluded.push(t.clone());
+        false
     });
     roots.retain(|t| tops.contains(t));
     // A subvolume needs no mount of its own, and g_file_trash treats it as a volume.
@@ -1402,8 +1403,13 @@ pub fn discover(v: &Volumes<'_>) -> Dirs {
             below.extend(subvolume_tops(root, &|p| blocked(p)));
         }
     }
-    tops.extend(below);
-    tops.extend(subvols);
+    // A parent scan can also reach a separately mounted, excluded tree.
+    tops.extend(
+        below
+            .into_iter()
+            .chain(subvols)
+            .filter(|p| !excluded.iter().any(|root| p.starts_with(root))),
+    );
     let fuse = fuse_mounts(v.table);
     for top in tops {
         // A FUSE mount whose server is gone can never be read again (a stale AppImage
@@ -2318,14 +2324,14 @@ mod tests {
             home: None,
             home_root: None,
             uid: me(),
-            extra_tops: &[top],
+            extra_tops: std::slice::from_ref(&top),
             host_subvols: false,
             blocked: &|_| false,
             fuse_gone: &|_| false,
             is_snapshot: &|_| Err(io::Error::from_raw_os_error(libc::EIO)),
             subvolumes: &|roots| {
                 assert!(roots.is_empty());
-                (Vec::new(), true)
+                (vec![top.clone()], true)
             },
         });
         assert!(found.dirs.is_empty());

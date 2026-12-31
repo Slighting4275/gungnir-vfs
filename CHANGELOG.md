@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Trash discovery no longer reuses cached subvolumes from excluded Btrfs roots. Listing, deletion and restoration use the current eligible volumes.
 - Trash scans report incomplete results when Btrfs cannot classify a volume. Unverified volumes remain excluded.
 - Restored trash discovery on Btrfs kernels that return status 1 with valid subvolume information. Snapshots, read-only subvolumes and empty results remain excluded.
 - Restored client builds on recent Zig nightlies by pinning the external C translator and isolating its package cache.

@@ -162,10 +162,27 @@ impl Ctx {
 /// The subvolume search, shared with its thread: the lock is never held across it.
 #[derive(Default)]
 struct Subvols {
-    /// The last search: when it ended, what it found, whether that was everything.
-    done: Option<(Instant, Vec<PathBuf>, bool)>,
-    /// When the search under way began.
+    done: Option<SubvolumeScan>,
     started: Option<Instant>,
+}
+
+struct SubvolumeScan {
+    roots: Vec<PathBuf>,
+    finished: Instant,
+    found: Vec<PathBuf>,
+    complete: bool,
+}
+
+impl Subvols {
+    // A failed or timed-out search may reuse only paths from the same eligible roots.
+    fn result(&self, roots: &[PathBuf], completed: bool) -> (Vec<PathBuf>, bool) {
+        self.done
+            .as_ref()
+            .filter(|scan| scan.roots == roots)
+            .map_or((Vec::new(), false), |scan| {
+                (scan.found.clone(), completed && scan.complete)
+            })
+    }
 }
 
 impl Wait {
@@ -333,13 +350,19 @@ impl Svc {
     fn subvolumes(&self, roots: Vec<PathBuf>, fresh: bool) -> (Vec<PathBuf>, bool) {
         let (lock, cv) = &*self.subvols;
         let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if !fresh
-            && let Some((at, found, complete)) = &g.done
-            && at.elapsed() < SUBVOLS_TTL
-        {
-            return (found.clone(), *complete);
+        if roots.is_empty() {
+            return (Vec::new(), true);
         }
-        if g.started.is_none() {
+        if !fresh
+            && g.done
+                .as_ref()
+                .is_some_and(|scan| scan.roots == roots && scan.finished.elapsed() < SUBVOLS_TTL)
+        {
+            return g.result(&roots, true);
+        }
+        let started_here = g.started.is_none();
+        if started_here {
+            let scan_roots = roots.clone();
             let shared = Arc::clone(&self.subvols);
             let ops = Arc::clone(&self.ops);
             let spawned = thread::Builder::new()
@@ -347,12 +370,12 @@ impl Svc {
                 .spawn(move || {
                     let skip = |p: &Path| ops.blocked(p.as_os_str().as_bytes()).is_some();
                     let (mut found, mut complete) = (Vec::new(), true);
-                    for root in roots {
+                    for root in &scan_roots {
                         // A hung root is named as skipped: that says more than "incomplete".
-                        if skip(&root) {
+                        if skip(root) {
                             continue;
                         }
-                        let (more, whole) = btrfs::subvolumes(&root, btrfs::SUBVOLS_MAX, &skip);
+                        let (more, whole) = btrfs::subvolumes(root, btrfs::SUBVOLS_MAX, &skip);
                         complete &= whole;
                         found.extend(
                             more.into_iter()
@@ -362,29 +385,31 @@ impl Svc {
                     }
                     let (lock, cv) = &*shared;
                     let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.done = Some((Instant::now(), found, complete));
+                    g.done = Some(SubvolumeScan {
+                        roots: scan_roots,
+                        finished: Instant::now(),
+                        found,
+                        complete,
+                    });
                     g.started = None;
                     cv.notify_all();
                 });
             if spawned.is_err() {
-                let found = g.done.as_ref().map_or_else(Vec::new, |d| d.1.clone());
-                return (found, false);
+                return g.result(&roots, false);
             }
             g.started = Some(Instant::now());
         }
         while let Some(t) = g.started {
             let Some(left) = SUBVOLS_WAIT.checked_sub(t.elapsed()) else {
-                let found = g.done.as_ref().map_or_else(Vec::new, |d| d.1.clone());
-                return (found, false);
+                return g.result(&roots, false);
             };
             g = cv
                 .wait_timeout(g, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        g.done
-            .as_ref()
-            .map_or((Vec::new(), false), |d| (d.1.clone(), d.2))
+        // A concurrent scan may predate a request to empty the trash.
+        g.result(&roots, started_here || !fresh)
     }
 
     /// [`trash::discover`] over the mount table as it is now. A table that cannot be read
@@ -1150,6 +1175,35 @@ mod tests {
         assert_eq!(reply_status(ST_OK, true), ST_OK);
     }
 
+    #[test]
+    fn changed_roots_cannot_reuse_excluded_subvolumes() {
+        let t = Dir::new("changed-roots");
+        let svc = svc(&t.0.join("home"), Fixture(Some(Vec::new())));
+        let roots = vec![PathBuf::from("/proc")];
+        let excluded = PathBuf::from("/volume");
+        let found = vec![excluded.join("child")];
+        let mut g = svc.subvols.0.lock().unwrap();
+        g.done = Some(SubvolumeScan {
+            roots: vec![roots[0].clone(), excluded],
+            finished: Instant::now(),
+            found,
+            complete: true,
+        });
+        drop(g);
+        assert_eq!(svc.subvolumes(Vec::new(), false), (Vec::new(), true));
+        assert_eq!(svc.subvolumes(roots.clone(), false), (Vec::new(), true));
+        let mut g = svc.subvols.0.lock().unwrap();
+        g.done.as_mut().unwrap().roots.push(PathBuf::from("/other"));
+        g.done
+            .as_mut()
+            .unwrap()
+            .found
+            .push(PathBuf::from("/other/child"));
+        g.started = Some(Instant::now() - SUBVOLS_WAIT);
+        drop(g);
+        assert_eq!(svc.subvolumes(roots, true), (Vec::new(), false));
+    }
+
     /// A search stuck under a hung mount holds nobody up, and says it is not complete.
     #[test]
     fn a_stuck_subvolume_search_costs_only_itself() {
@@ -1157,22 +1211,23 @@ mod tests {
         let svc = svc(&t.0.join("home"), Fixture(Some(Vec::new())));
         {
             let mut g = svc.subvols.0.lock().unwrap();
-            g.done = Some((
-                Instant::now() - SUBVOLS_TTL,
-                vec![PathBuf::from("/old")],
-                true,
-            ));
+            g.done = Some(SubvolumeScan {
+                roots: vec![PathBuf::from("/")],
+                finished: Instant::now() - SUBVOLS_TTL,
+                found: vec![PathBuf::from("/old")],
+                complete: true,
+            });
             g.started = Some(Instant::now());
         }
         let t0 = Instant::now();
-        let (found, complete) = svc.subvolumes(Vec::new(), false);
+        let (found, complete) = svc.subvolumes(vec![PathBuf::from("/")], false);
         assert!(t0.elapsed() < SUBVOLS_WAIT * 2);
         assert_eq!(found, vec![PathBuf::from("/old")]);
         assert!(!complete);
         // The lock was free all along, and an old search is not waited for at all.
         svc.subvols.0.lock().unwrap().started = Some(Instant::now() - SUBVOLS_WAIT);
         let t0 = Instant::now();
-        assert!(!svc.subvolumes(Vec::new(), true).1);
+        assert!(!svc.subvolumes(vec![PathBuf::from("/")], true).1);
         assert!(t0.elapsed() < Duration::from_millis(500));
     }
 

@@ -19,7 +19,11 @@ Only a reply before the deadline clears the suspect state. A late reply leaves t
 
 1. Check the mount table from a local directory. Run `findmnt -rnC -t fuse.sshfs -o TARGET,FSTYPE` to list SSHFS targets without walking their contents. An entry only confirms registration.
 2. Check the SSHFS service and the connection to its server. If the server is reachable, check that the exported folder itself is usable. On hosts that mount one another, keep the return mount outside the exported tree to avoid recursive traversal.
-3. Pause new transfers and account for pending writes. If reconnection fails, use the service that owns the mount to remount it once safe. Restarting `gungnird` does not reconnect SSHFS.
+3. Pause new transfers and account for pending writes. If a normal unmount reports a busy mount, wait for open files to close before restarting the service. If reconnection fails, use the service that owns the mount to remount it once safe. Restarting `gungnird` does not reconnect SSHFS.
 4. Confirm the mount is present and a known remote file can be read. Retry the failed operation after the monitor has had time to probe again. Check the destination before retrying a transfer.
 
 For a systemd user service, review `journalctl --user -u gungnird.service -n 50` locally. Remove account names, paths and server details before sharing diagnostics.
+
+## Incomplete Trash listings
+
+If Btrfs cannot classify a volume, the daemon omits it and reports an incomplete listing. A recent scan cannot bring back cached descendants of the excluded volume. Check the volume and refresh Trash before retrying a restore or deletion.
