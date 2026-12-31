@@ -28,6 +28,8 @@ For a systemd user service, review `journalctl --user -u gungnird.service -n 50`
 
 ## Incomplete Trash listings
 
+An absent trash directory or a missing `files/` directory under an owned trash directory contributes no items. If `files/` exists but `info/` is missing, the daemon reports an incomplete listing and Empty Trash reports a failure. The same applies when ownership or access checks fail. Check the affected directory before retrying.
+
 If Btrfs cannot classify a volume, the daemon omits it and reports an incomplete listing. A recent scan cannot bring back cached descendants of the excluded volume. Check the volume and refresh Trash before retrying a restore or deletion.
 
 The daemon’s Empty Trash request requires a fresh scan. If a scan is already running or times out, the daemon can still empty other reachable trash directories. It leaves cached subvolume entries alone and reports that items may remain. Wait for the scan to finish, refresh Trash and check what remains before retrying.

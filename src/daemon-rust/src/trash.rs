@@ -351,21 +351,41 @@ pub fn volume_dirs(top: &Path, uid: u32) -> Vec<TrashDir> {
     out
 }
 
+/// An absent trash is normal. An inaccessible or foreign trash may hide items.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Availability {
+    Missing,
+    Unavailable,
+    Ready,
+}
+
+pub(crate) fn availability(d: &TrashDir, uid: u32) -> Availability {
+    let owned = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && meta.uid() == uid => Availability::Ready,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Availability::Missing,
+        _ => Availability::Unavailable,
+    };
+    match owned(&d.dir) {
+        Availability::Ready => {}
+        other => return other,
+    }
+    match owned(&d.files()) {
+        Availability::Ready if owned(&d.info()) == Availability::Ready => Availability::Ready,
+        Availability::Missing => Availability::Missing,
+        _ => Availability::Unavailable,
+    }
+}
+
 /// `files/` and `info/` are real directories owned by `uid` (a symlink is refused).
 #[must_use]
 pub fn sound(d: &TrashDir, uid: u32) -> bool {
-    own_dir(&d.dir, uid) && own_dir(&d.files(), uid) && own_dir(&d.info(), uid)
+    availability(d, uid) == Availability::Ready
 }
 
-/// Whether `d` is a trash that exists but cannot be used. Absent directories are simply
-/// nothing to list; anything else that is not [`sound`] may hide items, so it can never
-/// count as empty.
+/// An existing trash that cannot be inspected may still contain items.
 #[must_use]
 pub fn unusable(d: &TrashDir, uid: u32) -> bool {
-    // Only "no such file" is absence: a stat that fails any other way cannot say so.
-    let absent =
-        |p: &Path| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound);
-    !absent(&d.dir) && (!absent(&d.files()) || !own_dir(&d.dir, uid)) && !sound(d, uid)
+    availability(d, uid) == Availability::Unavailable
 }
 
 /// A restore to `dest` stays where `d` allows it: on a volume, the directory it lands in

@@ -21,6 +21,8 @@
 //! the item, 18 items remain. Empty reports the first item error, else 18 if items
 //! remain, else 4 (suspect mount) naming the skipped volumes.
 
+mod discovery;
+use discovery::{Discovery, ScanKind};
 use std::{
     ffi::OsStr,
     fs,
@@ -35,7 +37,6 @@ use std::{
 };
 
 use crate::{
-    btrfs,
     fsid::{self, MountEntry},
     ipc::{self, Drain, Msg, PAYLOAD_MAX, Port, Service, Session},
     ops::{Done, OpError, OpKind, OpRequest, Ops, Progress, ST_CANCELLED, ST_OS_ERROR, Sink},
@@ -62,9 +63,6 @@ const CANCEL_WAIT: Duration = Duration::from_secs(2);
 const SLOT_LEASE: Duration = Duration::from_secs(63);
 /// Threads the service will leave blocked before it refuses everything.
 const STUCK_MAX: usize = 32;
-const SUBVOLS_TTL: Duration = Duration::from_secs(5);
-/// How long a request waits for a subvolume search before answering without it.
-const SUBVOLS_WAIT: Duration = Duration::from_secs(2);
 const BEAT: Duration = Duration::from_secs(5);
 const GONE_CHECK: Duration = Duration::from_millis(250);
 /// Items one snapshot keeps; a bigger list is cut, never an unbounded allocation.
@@ -159,37 +157,6 @@ impl Ctx {
     }
 }
 
-/// The subvolume search, shared with its thread: the lock is never held across it.
-#[derive(Default)]
-struct Subvols {
-    done: Option<SubvolumeScan>,
-    started: Option<Instant>,
-}
-
-struct SubvolumeScan {
-    roots: Vec<PathBuf>,
-    finished: Instant,
-    found: Vec<PathBuf>,
-    complete: bool,
-}
-
-impl Subvols {
-    fn matching_scan(&self, roots: &[PathBuf]) -> Option<&SubvolumeScan> {
-        self.done.as_ref().filter(|scan| scan.roots == roots)
-    }
-
-    // Listings can show partial results. Empty Trash must never delete from an old scan.
-    fn fallback(&self, roots: &[PathBuf], fresh: bool) -> (Vec<PathBuf>, bool) {
-        let found = if fresh {
-            Vec::new()
-        } else {
-            self.matching_scan(roots)
-                .map_or_else(Vec::new, |scan| scan.found.clone())
-        };
-        (found, false)
-    }
-}
-
 impl Wait {
     fn until(&self, end: Instant) -> Option<Result<(), OpError>> {
         let mut g = self.done.lock().unwrap_or_else(PoisonError::into_inner);
@@ -250,18 +217,8 @@ impl SvcConfig {
 
 /// What the service works on.
 pub struct Svc {
-    ops: Arc<Ops>,
-    home: Option<TrashDir>,
+    discovery: Discovery,
     xbel: Option<PathBuf>,
-    uid: u32,
-    /// `$HOME`, whose subvolumes hold trash as well.
-    home_root: Option<PathBuf>,
-    subvols: Arc<(Mutex<Subvols>, Condvar)>,
-    /// Search the host's btrfs mounts; test daemons keep to their own volume.
-    host_subvols: bool,
-    /// Volumes beyond the mount table (the test hook).
-    extra_tops: Vec<PathBuf>,
-    mounts: Box<dyn MountTable>,
     in_flight: AtomicUsize,
     /// Every running job: when it started, and whether it has ended.
     jobs: Mutex<Vec<(Instant, Arc<AtomicBool>)>>,
@@ -322,15 +279,8 @@ impl Svc {
             .as_ref()
             .map(|d| d.top.join("recently-used.xbel"));
         Arc::new(Self {
-            ops,
-            home: trash_home,
-            home_root: cfg.dirs.home.map(PathBuf::from),
-            subvols: Arc::default(),
-            host_subvols: cfg.host_subvols,
+            discovery: Discovery::new(ops, trash_home, cfg),
             xbel,
-            uid: cfg.uid,
-            extra_tops: cfg.extra_tops,
-            mounts: cfg.mounts,
             in_flight: AtomicUsize::new(0),
             jobs: Mutex::new(Vec::new()),
             draining: AtomicBool::new(false),
@@ -338,124 +288,20 @@ impl Svc {
         })
     }
 
-    fn blocked(&self, p: &Path) -> bool {
-        self.ops.blocked(p.as_os_str().as_bytes()).is_some()
-    }
-
-    /// Every trash directory reachable now, and the volumes skipped as hung or gone.
-    fn dirs(&self) -> Dirs {
-        self.dirs_as_of(false)
-    }
-
-    /// The subvolumes below `roots`, and whether that is all of them. Every item query
-    /// lists, and a machine can have hundreds: remembered briefly, except for an empty,
-    /// which has to answer for what is there now. The search runs on its own thread, one
-    /// at a time, with no lock held: a mount that hangs under it costs that thread, and
-    /// everyone else answers without it, saying the answer is not complete.
-    fn subvolumes(&self, roots: Vec<PathBuf>, fresh: bool) -> (Vec<PathBuf>, bool) {
-        let (lock, cv) = &*self.subvols;
-        let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if roots.is_empty() {
-            return (Vec::new(), true);
-        }
-        if !fresh
-            && let Some(scan) = g.matching_scan(&roots)
-            && scan.finished.elapsed() < SUBVOLS_TTL
-        {
-            return (scan.found.clone(), scan.complete);
-        }
-        // An in-flight scan predates this empty request. Let the caller retry
-        // instead of deleting from it or starting a second worker.
-        if fresh && g.started.is_some() {
-            return (Vec::new(), false);
-        }
-        if g.started.is_none() {
-            let scan_roots = roots.clone();
-            let shared = Arc::clone(&self.subvols);
-            let ops = Arc::clone(&self.ops);
-            let spawned = thread::Builder::new()
-                .name("gungnir-subvols".into())
-                .spawn(move || {
-                    let skip = |p: &Path| ops.blocked(p.as_os_str().as_bytes()).is_some();
-                    let (mut found, mut complete) = (Vec::new(), true);
-                    for root in &scan_roots {
-                        // A hung root is named as skipped: that says more than "incomplete".
-                        if skip(root) {
-                            continue;
-                        }
-                        let (more, whole) = btrfs::subvolumes(root, btrfs::SUBVOLS_MAX, &skip);
-                        complete &= whole;
-                        found.extend(
-                            more.into_iter()
-                                .filter(|p| !found.contains(p))
-                                .collect::<Vec<_>>(),
-                        );
-                    }
-                    let (lock, cv) = &*shared;
-                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.done = Some(SubvolumeScan {
-                        roots: scan_roots,
-                        finished: Instant::now(),
-                        found,
-                        complete,
-                    });
-                    g.started = None;
-                    cv.notify_all();
-                });
-            if spawned.is_err() {
-                return g.fallback(&roots, fresh);
-            }
-            g.started = Some(Instant::now());
-        }
-        while let Some(t) = g.started {
-            let Some(left) = SUBVOLS_WAIT.checked_sub(t.elapsed()) else {
-                return g.fallback(&roots, fresh);
-            };
-            g = cv
-                .wait_timeout(g, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        g.matching_scan(&roots).map_or((Vec::new(), false), |scan| {
-            (scan.found.clone(), scan.complete)
-        })
-    }
-
-    /// [`trash::discover`] over the mount table as it is now. A table that cannot be read
-    /// hides every volume: the listing then says it may not be all, never that the
-    /// volumes have no trash.
-    fn dirs_as_of(&self, fresh: bool) -> Dirs {
-        let (table, readable) = match self.mounts.read() {
-            Ok(t) => (t, true),
-            Err(_) => (Vec::new(), false),
-        };
-        let mut found = trash::discover(&trash::Volumes {
-            table: &table,
-            home: self.home.as_ref(),
-            home_root: self.home_root.as_deref(),
-            uid: self.uid,
-            extra_tops: &self.extra_tops,
-            host_subvols: self.host_subvols,
-            blocked: &|p| self.blocked(p),
-            fuse_gone: &|p| self.ops.gone(p.as_os_str().as_bytes()),
-            is_snapshot: &btrfs::is_snapshot,
-            subvolumes: &|roots| self.subvolumes(roots, fresh),
-        });
-        found.complete &= readable;
-        found
-    }
-
     /// Everything in every trash, and whether that may not be all of it.
     fn snapshot_trash(&self) -> (Vec<Item>, bool) {
-        let found = self.dirs();
+        let found = self.discovery.scan(ScanKind::Listing);
         let mut partial = !found.complete || !found.skipped.is_empty();
         let mut items = Vec::new();
         let mut left = trash::SCAN_BYTES_MAX;
-        for d in found.dirs.iter() {
-            if !trash::sound(d, self.uid) {
-                partial |= trash::unusable(d, self.uid);
-                continue;
-            }
+        for d in found.directories() {
+            let d = match d {
+                discovery::Directory::Ready(d) => d,
+                discovery::Directory::Unavailable => {
+                    partial = true;
+                    continue;
+                }
+            };
             match trash::scan_capped(d, &mut left) {
                 Ok(i) => {
                     partial |= left == 0 || trash::stuck_orphans(d, &i);
@@ -485,7 +331,7 @@ impl Svc {
             let tp = Path::new(OsStr::from_bytes(&target));
             // A file on a hung mount is listed without touching it.
             if !target.is_empty()
-                && !self.blocked(tp)
+                && !self.discovery.blocked(tp)
                 && let Ok(m) = fs::symlink_metadata(tp)
             {
                 use std::os::unix::fs::MetadataExt;
@@ -533,12 +379,12 @@ impl Svc {
             return Err(Failure::st(ST_NOT_FOUND));
         }
         let (d, entry) = trash::resolve(&found.dirs, item).ok_or_else(|| self.unresolved(item))?;
-        if !trash::sound(d, self.uid) {
+        if !trash::sound(d, self.discovery.uid) {
             return Err(Failure::os(libc::ENOTDIR));
         }
         // A mount can sit inside a trashed folder: known hung, it is not to be touched.
         let inner = d.files().join(OsStr::from_bytes(&entry));
-        if self.blocked(&inner.join(OsStr::from_bytes(rel))) {
+        if self.discovery.blocked(&inner.join(OsStr::from_bytes(rel))) {
             return Err(Failure::st(ST_SUSPECT_MOUNT));
         }
         let pins = d.pins().map_err(|e| missing_or(&e))?;
@@ -558,7 +404,7 @@ impl Svc {
                 .ok_or(Failure::st(ST_NOT_FOUND))?;
             return Ok(self.recent_item(e));
         }
-        let found = self.dirs();
+        let found = self.discovery.dirs(ScanKind::Listing);
         let (d, entry, rel, pins) = self.locate(&found, name)?;
         if rel.is_empty() {
             return Ok(trash::item_in(d, &pins, &entry));
@@ -567,10 +413,10 @@ impl Svc {
     }
 
     fn children(&self, name: &[u8]) -> Result<(Vec<Item>, bool), Failure> {
-        let found = self.dirs();
+        let found = self.discovery.dirs(ScanKind::Listing);
         let (d, entry, rel, pins) = self.locate(&found, name)?;
         let mut left = trash::SCAN_BYTES_MAX;
-        let skip = |t: &[u8]| self.blocked(Path::new(OsStr::from_bytes(t)));
+        let skip = |t: &[u8]| self.discovery.blocked(Path::new(OsStr::from_bytes(t)));
         let items = trash::children_of(d, &pins, &entry, rel, name, &mut left, &skip)
             .map_err(|e| missing_or(&e))?;
         let partial = left == 0;
@@ -588,10 +434,11 @@ impl Svc {
                 trash::fnv(h, &m.len().to_le_bytes())
             });
         }
-        self.dirs()
+        self.discovery
+            .dirs(ScanKind::Listing)
             .dirs
             .iter()
-            .filter(|d| trash::sound(d, self.uid))
+            .filter(|d| trash::sound(d, self.discovery.uid))
             .fold(1, |h, d| trash::fnv(h, &trash::stamp(d).to_le_bytes()))
     }
 
@@ -604,7 +451,7 @@ impl Svc {
     /// Run one op to its end, within the deadline, telling the client it is alive.
     fn run(&self, req: OpRequest, ctx: &Ctx) -> Result<(), Failure> {
         let w = Arc::new(Wait::default());
-        let ctl = self.ops.submit(req, w.clone())?;
+        let ctl = self.discovery.ops.submit(req, w.clone())?;
         let end = Instant::now() + OP_DEADLINE;
         loop {
             let now = Instant::now();
@@ -619,7 +466,7 @@ impl Svc {
                 ctx.port.reply(MSG_VFS_BEAT, ctx.seq, &[]);
             }
         }
-        self.ops.cancel(&ctl);
+        self.discovery.ops.cancel(&ctl);
         match w.until(Instant::now() + CANCEL_WAIT) {
             Some(r) => r.map_err(Failure::from),
             None => Err(Failure::st(ST_TIMEOUT)),
@@ -628,7 +475,10 @@ impl Svc {
 
     /// Delete one item ([`trash::delete`]), its payload through the M8 engine.
     fn delete_item(&self, d: &TrashDir, entry: &[u8], ctx: &Ctx) -> Result<(), Failure> {
-        trash::delete(d, self.uid, entry, |s| self.run(op_request(s), ctx)).map_err(item_failure)
+        trash::delete(d, self.discovery.uid, entry, |s| {
+            self.run(op_request(s), ctx)
+        })
+        .map_err(item_failure)
     }
 
     fn delete(&self, scheme: u8, name: &[u8], ctx: &Ctx) -> Result<(), Failure> {
@@ -641,7 +491,7 @@ impl Svc {
                 recent::ForgetError::Io(e) => io_failure(&e),
             });
         }
-        let found = self.dirs();
+        let found = self.discovery.dirs(ScanKind::Listing);
         let (d, entry) = trash::resolve(&found.dirs, name).ok_or_else(|| self.unresolved(name))?;
         self.delete_item(d, &entry, ctx)
     }
@@ -656,9 +506,9 @@ impl Svc {
     }
 
     fn restore(&self, name: &[u8], dest: &[u8], ctx: &Ctx) -> Result<(), Failure> {
-        let found = self.dirs();
+        let found = self.discovery.dirs(ScanKind::Listing);
         let (d, entry) = trash::resolve(&found.dirs, name).ok_or_else(|| self.unresolved(name))?;
-        trash::restore(d, self.uid, &entry, dest, |s| {
+        trash::restore(d, self.discovery.uid, &entry, dest, |s| {
             self.run(op_request(s), ctx).map_err(restore_failure)
         })
         .map_err(item_failure)
@@ -666,24 +516,21 @@ impl Svc {
 
     /// Empty what can be reached. Returns the reply status and body.
     fn empty(&self, ctx: &Ctx) -> (u32, Vec<u8>) {
-        let Dirs {
-            dirs,
-            skipped,
-            complete,
-        } = self.dirs_as_of(true);
+        let found = self.discovery.scan(ScanKind::Empty);
+        let skipped = &found.skipped;
         let (mut deleted, mut failed) = (0u32, 0u32);
         let mut first: Option<Failure> = None;
         // More subvolumes than were looked at: one of them may hold a trash.
-        let mut truncated = !complete;
-        'dirs: for d in &dirs {
-            if trash::unusable(d, self.uid) {
-                failed += 1;
-                first.get_or_insert(Failure::os(libc::ENOTDIR));
-                continue;
-            }
-            if !trash::sound(d, self.uid) {
-                continue; // nothing there yet
-            }
+        let mut truncated = !found.complete;
+        'dirs: for d in found.directories() {
+            let d = match d {
+                discovery::Directory::Ready(d) => d,
+                discovery::Directory::Unavailable => {
+                    failed += 1;
+                    first.get_or_insert(Failure::os(libc::ENOTDIR));
+                    continue;
+                }
+            };
             let items = match trash::scan(d) {
                 Ok(i) => i,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -718,7 +565,7 @@ impl Svc {
             }
         }
         let mut names = Vec::new();
-        for p in &skipped {
+        for p in skipped {
             if !names.is_empty() {
                 names.push(b' ');
             }
@@ -898,10 +745,14 @@ impl Svc {
     /// Why `name` resolves to nothing: its volume is hung or gone, or it is no item.
     fn unresolved(&self, name: &[u8]) -> Failure {
         match trash::volume_of(name) {
-            Some(dir) if self.blocked(&dir) => Failure::st(ST_SUSPECT_MOUNT),
+            Some(dir) if self.discovery.blocked(&dir) => Failure::st(ST_SUSPECT_MOUNT),
             // The home trash left the list because its mount hung: that is no missing item.
             None if name.starts_with(b"h-")
-                && self.home.as_ref().is_some_and(|h| self.blocked(&h.dir)) =>
+                && self
+                    .discovery
+                    .home
+                    .as_ref()
+                    .is_some_and(|h| self.discovery.blocked(&h.dir)) =>
             {
                 Failure::st(ST_SUSPECT_MOUNT)
             }
@@ -1185,65 +1036,6 @@ mod tests {
     }
 
     #[test]
-    fn changed_roots_cannot_reuse_excluded_subvolumes() {
-        let t = Dir::new("changed-roots");
-        let svc = svc(&t.0.join("home"), Fixture(Some(Vec::new())));
-        let roots = vec![PathBuf::from("/proc")];
-        let excluded = PathBuf::from("/volume");
-        let found = vec![excluded.join("child")];
-        let mut g = svc.subvols.0.lock().unwrap();
-        g.done = Some(SubvolumeScan {
-            roots: vec![roots[0].clone(), excluded],
-            finished: Instant::now(),
-            found,
-            complete: true,
-        });
-        drop(g);
-        assert_eq!(svc.subvolumes(Vec::new(), false), (Vec::new(), true));
-        assert_eq!(svc.subvolumes(roots.clone(), false), (Vec::new(), true));
-        let mut g = svc.subvols.0.lock().unwrap();
-        g.done.as_mut().unwrap().roots.push(PathBuf::from("/other"));
-        g.done
-            .as_mut()
-            .unwrap()
-            .found
-            .push(PathBuf::from("/other/child"));
-        g.started = Some(Instant::now() - SUBVOLS_WAIT);
-        drop(g);
-        assert_eq!(svc.subvolumes(roots, true), (Vec::new(), false));
-    }
-
-    /// A search stuck under a hung mount holds nobody up, and says it is not complete.
-    #[test]
-    fn a_stuck_subvolume_search_costs_only_itself() {
-        let t = Dir::new("stuck-subvols");
-        let svc = svc(&t.0.join("home"), Fixture(Some(Vec::new())));
-        {
-            let mut g = svc.subvols.0.lock().unwrap();
-            g.done = Some(SubvolumeScan {
-                roots: vec![PathBuf::from("/")],
-                finished: Instant::now() - SUBVOLS_TTL,
-                found: vec![PathBuf::from("/old")],
-                complete: true,
-            });
-            g.started = Some(Instant::now());
-        }
-        let t0 = Instant::now();
-        let (found, complete) = svc.subvolumes(vec![PathBuf::from("/")], false);
-        assert!(t0.elapsed() < SUBVOLS_WAIT * 2);
-        assert_eq!(found, vec![PathBuf::from("/old")]);
-        assert!(!complete);
-        // The lock was free all along, and an old search is not waited for at all.
-        svc.subvols.0.lock().unwrap().started = Some(Instant::now() - SUBVOLS_WAIT);
-        let t0 = Instant::now();
-        assert_eq!(
-            svc.subvolumes(vec![PathBuf::from("/")], true),
-            (Vec::new(), false)
-        );
-        assert!(t0.elapsed() < Duration::from_millis(500));
-    }
-
-    #[test]
     fn empty_never_uses_stale_subvolumes() {
         let t = Dir::new("empty-stale");
         let root = t.0.join("root");
@@ -1263,19 +1055,15 @@ mod tests {
         let mut svc = svc(&t.0.join("home"), Fixture(Some(Vec::new())));
         Arc::get_mut(&mut svc)
             .unwrap()
-            .extra_tops
-            .push(root.clone());
-        let mut g = svc.subvols.0.lock().unwrap();
-        g.done = Some(SubvolumeScan {
-            roots: vec![root.clone()],
-            finished: Instant::now(),
-            found: vec![child.clone()],
-            complete: true,
-        });
-        g.started = Some(Instant::now() - SUBVOLS_WAIT);
-        assert_eq!(g.fallback(&[root], true), (Vec::new(), false));
-        drop(g);
-        assert!(svc.dirs().dirs.iter().any(|d| d.top == child));
+            .discovery
+            .seed_stalled_scan(root, child.clone());
+        assert!(
+            svc.discovery
+                .dirs(ScanKind::Listing)
+                .dirs
+                .iter()
+                .any(|d| d.top == child)
+        );
         let (shm, _fd) = crate::ipc::Shm::create().expect("shm");
         let ctx = Ctx {
             port: Arc::new(crate::ipc::Port::for_test(shm)),
@@ -1286,6 +1074,28 @@ mod tests {
         assert_eq!(svc.empty(&ctx).0, ST_NOT_EMPTY);
         assert_eq!(fs::read(payload).unwrap(), b"keep");
         assert!(info.exists());
+    }
+
+    #[test]
+    fn missing_and_unusable_trash_have_distinct_outcomes() {
+        let t = Dir::new("trash-availability");
+        let svc = svc(&t.0.join("home"), Fixture(Some(Vec::new())));
+        let trash = svc.discovery.home.as_ref().unwrap();
+        let (shm, _fd) = crate::ipc::Shm::create().unwrap();
+        let ctx = Ctx {
+            port: Arc::new(crate::ipc::Port::for_test(shm)),
+            seq: 1,
+            last_beat: Mutex::new(Instant::now()),
+            gone: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(!svc.snapshot_trash().1);
+        assert_eq!(svc.empty(&ctx).0, ST_OK);
+        fs::create_dir_all(trash.files()).unwrap();
+        let payload = trash.files().join("saved");
+        fs::write(&payload, b"keep").unwrap();
+        assert!(svc.snapshot_trash().1);
+        assert_eq!(svc.empty(&ctx).0, ST_OS_ERROR);
+        assert_eq!(fs::read(payload).unwrap(), b"keep");
     }
 
     /// How an enumeration learns it was not told everything.
@@ -1488,7 +1298,7 @@ mod tests {
         let mut table = table_line(b"/mnt/caf\xe9");
         table.extend(table_line(vol.as_os_str().as_bytes()));
         let s = svc(&t.0.join("home"), Fixture(Some(table)));
-        let found = s.dirs_as_of(false);
+        let found = s.discovery.dirs(ScanKind::Listing);
         assert!(
             found.dirs.iter().any(|d| d.top == vol),
             "the volume trash is listed: {:?}",
@@ -1504,7 +1314,7 @@ mod tests {
         let t = Dir::new("cancel-empty");
         let home = t.0.join("home");
         let s = svc(&home, Fixture(Some(Vec::new())));
-        let trash = s.home.clone().expect("home trash");
+        let trash = s.discovery.home.clone().expect("home trash");
         fs::create_dir_all(trash.files()).unwrap();
         fs::create_dir_all(trash.info()).unwrap();
         for e in ["a", "b"] {
@@ -1540,7 +1350,7 @@ mod tests {
     fn an_unreadable_mount_table_is_no_complete_listing() {
         let t = Dir::new("notable");
         let s = svc(&t.0.join("home"), Fixture(None));
-        assert!(!s.dirs_as_of(false).complete);
+        assert!(!s.discovery.dirs(ScanKind::Listing).complete);
         let (_, partial) = s.snapshot_trash();
         assert!(partial);
     }

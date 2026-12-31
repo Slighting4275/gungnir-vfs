@@ -12,6 +12,8 @@
 
 ### Development
 
+- Moved Trash discovery, subvolume caching and directory checks into one module. Listing and Empty Trash check each directory as they reach it.
+- Added tests for a stalled scan with cached items and for the distinction between missing and unusable trash directories.
 - The pre-commit hook now runs the configured privacy check before static checks. Rejected content stays out of hook output.
 
 ### Documentation
