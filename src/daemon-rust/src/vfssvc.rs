@@ -174,14 +174,19 @@ struct SubvolumeScan {
 }
 
 impl Subvols {
-    // A failed or timed-out search may reuse only paths from the same eligible roots.
-    fn result(&self, roots: &[PathBuf], completed: bool) -> (Vec<PathBuf>, bool) {
-        self.done
-            .as_ref()
-            .filter(|scan| scan.roots == roots)
-            .map_or((Vec::new(), false), |scan| {
-                (scan.found.clone(), completed && scan.complete)
-            })
+    fn matching_scan(&self, roots: &[PathBuf]) -> Option<&SubvolumeScan> {
+        self.done.as_ref().filter(|scan| scan.roots == roots)
+    }
+
+    // Listings can show partial results. Empty Trash must never delete from an old scan.
+    fn fallback(&self, roots: &[PathBuf], fresh: bool) -> (Vec<PathBuf>, bool) {
+        let found = if fresh {
+            Vec::new()
+        } else {
+            self.matching_scan(roots)
+                .map_or_else(Vec::new, |scan| scan.found.clone())
+        };
+        (found, false)
     }
 }
 
@@ -354,14 +359,17 @@ impl Svc {
             return (Vec::new(), true);
         }
         if !fresh
-            && g.done
-                .as_ref()
-                .is_some_and(|scan| scan.roots == roots && scan.finished.elapsed() < SUBVOLS_TTL)
+            && let Some(scan) = g.matching_scan(&roots)
+            && scan.finished.elapsed() < SUBVOLS_TTL
         {
-            return g.result(&roots, true);
+            return (scan.found.clone(), scan.complete);
         }
-        let started_here = g.started.is_none();
-        if started_here {
+        // An in-flight scan predates this empty request. Let the caller retry
+        // instead of deleting from it or starting a second worker.
+        if fresh && g.started.is_some() {
+            return (Vec::new(), false);
+        }
+        if g.started.is_none() {
             let scan_roots = roots.clone();
             let shared = Arc::clone(&self.subvols);
             let ops = Arc::clone(&self.ops);
@@ -395,21 +403,22 @@ impl Svc {
                     cv.notify_all();
                 });
             if spawned.is_err() {
-                return g.result(&roots, false);
+                return g.fallback(&roots, fresh);
             }
             g.started = Some(Instant::now());
         }
         while let Some(t) = g.started {
             let Some(left) = SUBVOLS_WAIT.checked_sub(t.elapsed()) else {
-                return g.result(&roots, false);
+                return g.fallback(&roots, fresh);
             };
             g = cv
                 .wait_timeout(g, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        // A concurrent scan may predate a request to empty the trash.
-        g.result(&roots, started_here || !fresh)
+        g.matching_scan(&roots).map_or((Vec::new(), false), |scan| {
+            (scan.found.clone(), scan.complete)
+        })
     }
 
     /// [`trash::discover`] over the mount table as it is now. A table that cannot be read
@@ -1227,8 +1236,56 @@ mod tests {
         // The lock was free all along, and an old search is not waited for at all.
         svc.subvols.0.lock().unwrap().started = Some(Instant::now() - SUBVOLS_WAIT);
         let t0 = Instant::now();
-        assert!(!svc.subvolumes(vec![PathBuf::from("/")], true).1);
+        assert_eq!(
+            svc.subvolumes(vec![PathBuf::from("/")], true),
+            (Vec::new(), false)
+        );
         assert!(t0.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn empty_never_uses_stale_subvolumes() {
+        let t = Dir::new("empty-stale");
+        let root = t.0.join("root");
+        let child = root.join("child");
+        let trash = child.join(format!(".Trash-{}", me()));
+        fs::create_dir_all(trash.join("files")).unwrap();
+        fs::create_dir_all(trash.join("info")).unwrap();
+        let payload = trash.join("files/item");
+        let info = trash.join("info/item.trashinfo");
+        fs::write(&payload, b"keep").unwrap();
+        fs::write(
+            &info,
+            b"[Trash Info]\nPath=/item\nDeletionDate=2026-10-31T10:00:00\n",
+        )
+        .unwrap();
+
+        let mut svc = svc(&t.0.join("home"), Fixture(Some(Vec::new())));
+        Arc::get_mut(&mut svc)
+            .unwrap()
+            .extra_tops
+            .push(root.clone());
+        let mut g = svc.subvols.0.lock().unwrap();
+        g.done = Some(SubvolumeScan {
+            roots: vec![root.clone()],
+            finished: Instant::now(),
+            found: vec![child.clone()],
+            complete: true,
+        });
+        g.started = Some(Instant::now() - SUBVOLS_WAIT);
+        assert_eq!(g.fallback(&[root], true), (Vec::new(), false));
+        drop(g);
+        assert!(svc.dirs().dirs.iter().any(|d| d.top == child));
+        let (shm, _fd) = crate::ipc::Shm::create().expect("shm");
+        let ctx = Ctx {
+            port: Arc::new(crate::ipc::Port::for_test(shm)),
+            seq: 1,
+            last_beat: Mutex::new(Instant::now()),
+            gone: Arc::new(AtomicBool::new(false)),
+        };
+        assert_eq!(svc.empty(&ctx).0, ST_NOT_EMPTY);
+        assert_eq!(fs::read(payload).unwrap(), b"keep");
+        assert!(info.exists());
     }
 
     /// How an enumeration learns it was not told everything.

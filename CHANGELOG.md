@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Empty Trash skips cached Btrfs subvolumes when a fresh scan cannot finish. It reports incomplete results and leaves those items in place.
 - Trash discovery no longer reuses cached subvolumes from excluded Btrfs roots. Listing, deletion and restoration use the current eligible volumes.
 - Trash scans report incomplete results when Btrfs cannot classify a volume. Unverified volumes remain excluded.
 - Restored trash discovery on Btrfs kernels that return status 1 with valid subvolume information. Snapshots, read-only subvolumes and empty results remain excluded.
