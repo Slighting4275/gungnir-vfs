@@ -134,8 +134,16 @@ pub fn is_snapshot(path: &Path) -> io::Result<bool> {
     if !is_btrfs(path)? {
         return Ok(false);
     }
+    snapshot_on_btrfs(path)
+}
+
+fn snapshot_on_btrfs(path: &Path) -> io::Result<bool> {
     let flags = libc::O_RDONLY | libc::O_DIRECTORY;
-    let fd = open_at(libc::AT_FDCWD, path.as_os_str().as_bytes(), flags)?;
+    let fd = match open_at(libc::AT_FDCWD, path.as_os_str().as_bytes(), flags) {
+        // A file bind mount cannot contain a trash directory or subvolumes.
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Ok(false),
+        result => result?,
+    };
     live(fd.as_raw_fd()).map(|writable| !writable)
 }
 
@@ -498,6 +506,14 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&a);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_mounts_cannot_hold_trash() {
+        let file = Path::new("/proc/self/mountinfo");
+        assert!(!snapshot_on_btrfs(file).unwrap());
+        assert!(subvolumes(file, 8, &|_| false).1);
+        assert!(snapshot_on_btrfs(Path::new("/nonexistent/x")).is_err());
     }
 
     #[test]
