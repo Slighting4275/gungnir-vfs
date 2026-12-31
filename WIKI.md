@@ -22,6 +22,8 @@ Only a reply before the deadline clears the suspect state. A late reply leaves t
 3. Pause new transfers and account for pending writes. If a normal unmount reports a busy mount, wait for open files to close before restarting the service. If reconnection fails, use the service that owns the mount to remount it once safe. Restarting `gungnird` does not reconnect SSHFS.
 4. Confirm the mount is present and a known remote file can be read. Retry the failed operation after the monitor has had time to probe again. Check the destination before retrying a transfer.
 
+An SSHFS transport can reconnect after a stalled read if no writes are pending. The failed read may need to be retried. A frozen SSHFS process or a pending write can still require intervention. The daemon reports mount health independently of the SSHFS service.
+
 For a systemd user service, review `journalctl --user -u gungnird.service -n 50` locally. Remove account names, paths and server details before sharing diagnostics.
 
 ## Incomplete Trash listings
@@ -29,3 +31,9 @@ For a systemd user service, review `journalctl --user -u gungnird.service -n 50`
 If Btrfs cannot classify a volume, the daemon omits it and reports an incomplete listing. A recent scan cannot bring back cached descendants of the excluded volume. Check the volume and refresh Trash before retrying a restore or deletion.
 
 The daemon’s Empty Trash request requires a fresh scan. If a scan is already running or times out, the daemon can still empty other reachable trash directories. It leaves cached subvolume entries alone and reports that items may remain. Wait for the scan to finish, refresh Trash and check what remains before retrying.
+
+## Verify a change
+
+Use `./check --install-hook` for pre-commit checks. If a local privacy scanner is configured, the hook runs it before the static checks and reports failures without printing rejected lines.
+
+To verify cross-user isolation, open the GitLab pipeline for the exact commit. In the successful `rust:test-hooks` job, check for `ok   cross-user tests as root`. This final gate runs both tests with a second user even when the earlier unprivileged run skips them.

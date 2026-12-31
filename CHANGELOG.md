@@ -10,8 +10,13 @@
 - Restored trash discovery on Btrfs kernels that return status 1 with valid subvolume information. Snapshots, read-only subvolumes and empty results remain excluded.
 - Restored client builds on recent Zig nightlies by pinning the external C translator and isolating its package cache.
 
+### Development
+
+- The pre-commit hook now runs the configured privacy check before static checks. Rejected content stays out of hook output.
+
 ### Documentation
 
+- Clarified SSHFS reconnection limits and how to verify the root-only cross-user tests in CI.
 - Clarified the initial mount state and how late probe replies affect recovery.
 - Documented how to interpret mount health states and recover an SSHFS connection after a `SuspectMount` error.
 - Clarified which metadata requests the daemon protects and how to check a mount before retrying a transfer.

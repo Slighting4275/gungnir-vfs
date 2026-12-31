@@ -126,6 +126,10 @@ Every push and merge request executes [`.gitlab-ci.yml`](.gitlab-ci.yml) against
 - `cargo test --release --no-fail-fast`, with the io_uring engine (`rust:test`) and, in its own job, with `GUNGNIR_NO_URING=1` (thread engine, `rust:test-no-uring`)
 - `./zb test --summary all` across all 14 integration test modes: `opt-in`, `no-opt-in`, `daemon`, `hung`, `metadata`, `gio-metadata`, `gio-cli`, `daemon-stopped`, `ui-thread`, `hung-mount`, `file-ops`, `volmon`, `volmon-off`, `volmon-installed`.
 
+The `rust:test-hooks` job also runs `./check cross-user` as root. Look for `ok   cross-user tests as root` in the successful job for the exact commit. The earlier unprivileged run can skip those tests.
+
+Run `./check --install-hook` to enable the pre-commit hook. It runs the local `gungnir.privacyHook` if configured, otherwise the configured `privacy-scan.hook`, then `./check --fast`. See the [verification guide](WIKI.md#verify-a-change).
+
 Scheduled and manually started pipelines also run `rust:perf`: `cargo test --release --test stress_throughput -- --ignored`, the 50,000-event benchmark with its SLO asserts.
 
 ---

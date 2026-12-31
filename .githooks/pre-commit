@@ -1,3 +1,9 @@
 #!/bin/sh
 # Static checks before every commit (seconds). Install: ./check --install-hook
+set -eu
+if guard=$(git config --type=path --get gungnir.privacyHook); then
+    "$guard" staged
+elif scanner=$(git config --type=path --get privacy-scan.hook); then
+    "$scanner" >/dev/null 2>&1 || { echo 'FAIL staged privacy scan' >&2; exit 1; }
+fi
 exec "$(git rev-parse --show-toplevel)/check" --fast
